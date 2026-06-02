@@ -8,4 +8,5 @@ package-lock.json
 
 # build
 main.js
+dist/
 *.js.map
