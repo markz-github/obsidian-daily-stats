@@ -1,4 +1,4 @@
-import { App, TFile, Plugin, MarkdownView, debounce, Debouncer, WorkspaceLeaf, addIcon, PluginSettingTab, Setting } from 'obsidian';
+import { App, TFile, Plugin, MarkdownView, debounce, Debouncer, WorkspaceLeaf, addIcon, PluginSettingTab, Setting, Notice, normalizePath } from 'obsidian';
 import { VIEW_TYPE_STATS_TRACKER } from './constants';
 import StatsTrackerView from './view';
 
@@ -11,12 +11,14 @@ interface DailyStatsSettings {
 	dayCounts: Record<string, number>;
 	todaysWordCount: Record<string, WordCount>;
 	saveIntervalSeconds: number;
+	dataFilePath: string;
 }
 
 const DEFAULT_SETTINGS: DailyStatsSettings = {
 	dayCounts: {},
 	todaysWordCount: {},
 	saveIntervalSeconds: 30,
+	dataFilePath: 'Daily Stats/daily-stats.json',
 }
 
 export default class DailyStats extends Plugin {
@@ -29,6 +31,7 @@ export default class DailyStats extends Plugin {
 	private view: StatsTrackerView;
 	private dirty: boolean = false;
 	private saveIntervalId: number | null = null;
+	private storageQueue: Promise<void> = Promise.resolve();
 
 	async onload() {
 		await this.loadSettings();
@@ -165,14 +168,139 @@ export default class DailyStats extends Plugin {
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const adapter = this.app.vault.adapter;
+		const hasConfig = await adapter.exists(this.configFilePath);
+		const config = hasConfig ? JSON.parse(await adapter.read(this.configFilePath)) : {};
+		if (!config || typeof config !== 'object' || Array.isArray(config)
+			|| (config.dataFilePath !== undefined && typeof config.dataFilePath !== 'string')) {
+			throw new Error('Invalid Daily Stats config.json.');
+		}
+		this.settings = {
+			dayCounts: {}, todaysWordCount: {},
+			saveIntervalSeconds: config.saveIntervalSeconds === undefined ? DEFAULT_SETTINGS.saveIntervalSeconds : config.saveIntervalSeconds,
+			dataFilePath: config.dataFilePath || DEFAULT_SETTINGS.dataFilePath,
+		};
 		this.settings.saveIntervalSeconds = this.normalizeSaveIntervalSeconds(this.settings.saveIntervalSeconds);
+		this.settings.dataFilePath = this.normalizeDataFilePath(this.settings.dataFilePath || '');
+		if (this.settings.dataFilePath) {
+			try {
+				if (await this.app.vault.adapter.exists(this.settings.dataFilePath)) {
+					const stats = this.parseStats(await this.app.vault.adapter.read(this.settings.dataFilePath));
+					this.settings.dayCounts = stats.dayCounts;
+					this.settings.todaysWordCount = stats.todaysWordCount;
+				} else if (!hasConfig) {
+					await this.writeStats(this.settings.dataFilePath);
+				} else {
+					throw new Error('The configured stats file is missing.');
+				}
+			} catch (error) {
+				new Notice('Daily Stats: could not load the stats file. Check its path and JSON contents before reloading.');
+				throw error;
+			}
+		}
+		if (!hasConfig) await this.writeConfig(this.settings);
+	}
+
+	private get configFilePath(): string {
+		const folder = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+		return normalizePath(`${folder}/config.json`);
+	}
+
+	private async writeConfig(settings: Pick<DailyStatsSettings, 'saveIntervalSeconds' | 'dataFilePath'>) {
+		await this.app.vault.adapter.write(this.configFilePath, JSON.stringify({
+			saveIntervalSeconds: settings.saveIntervalSeconds,
+			dataFilePath: settings.dataFilePath,
+		}, null, 2));
 	}
 
 	async saveSettings() {
-		if (Object.keys(this.settings.dayCounts).length > 0) { //ensuring we never reset the data by accident
-			await this.saveData(this.settings);
+		await this.queueStorage(async () => {
+			if (this.settings.dataFilePath) {
+				await this.writeStats(this.settings.dataFilePath);
+			}
+			await this.writeConfig(this.settings);
+		});
+	}
+
+	private queueStorage(operation: () => Promise<void>): Promise<void> {
+		const result = this.storageQueue.then(operation);
+		this.storageQueue = result.catch(() => {});
+		return result;
+	}
+
+	private normalizeDataFilePath(value: string): string {
+		const path = value.trim().replace(/\\/g, '/');
+		if (!path) return DEFAULT_SETTINGS.dataFilePath;
+		if (path.startsWith('/') || path.includes(':') || path.split('/').some(part => part === '..' || part === '.')) {
+			throw new Error('Use a path relative to the vault, without . or .. segments.');
 		}
+		const normalized = normalizePath(path);
+		if (!normalized.toLowerCase().endsWith('.json') || normalized === this.app.vault.configDir || normalized.startsWith(this.app.vault.configDir + '/')) {
+			throw new Error('Choose a .json file outside the Obsidian configuration folder.');
+		}
+		return normalized;
+	}
+
+	private parseStats(contents: string): Pick<DailyStatsSettings, 'dayCounts' | 'todaysWordCount'> {
+		const stats = JSON.parse(contents);
+		const isRecord = (value: any) => value && typeof value === 'object' && !Array.isArray(value);
+		if (!isRecord(stats) || !isRecord(stats.dayCounts) || !isRecord(stats.todaysWordCount)
+			|| !Object.values(stats.dayCounts).every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)
+			|| !Object.values(stats.todaysWordCount).every((value: any) => isRecord(value)
+				&& typeof value.initial === 'number' && Number.isFinite(value.initial) && value.initial >= 0
+				&& typeof value.current === 'number' && Number.isFinite(value.current) && value.current >= 0)) {
+			throw new Error('The selected file does not contain valid Daily Stats data.');
+		}
+		return { dayCounts: stats.dayCounts, todaysWordCount: stats.todaysWordCount };
+	}
+
+	private async writeStats(path: string) {
+		const parts = path.split('/');
+		parts.pop();
+		let folder = '';
+		for (const part of parts) {
+			folder = folder ? folder + '/' + part : part;
+			if (!await this.app.vault.adapter.exists(folder)) {
+				await this.app.vault.adapter.mkdir(folder);
+			}
+		}
+		await this.app.vault.adapter.write(path, JSON.stringify({
+			dayCounts: this.settings.dayCounts,
+			todaysWordCount: this.settings.todaysWordCount,
+		}, null, 2));
+	}
+
+	async setDataFilePath(value: string) {
+		const path = this.normalizeDataFilePath(value);
+		await this.queueStorage(async () => {
+			if (path === this.settings.dataFilePath) return;
+			if (path) {
+				if (await this.app.vault.adapter.exists(path)) {
+					const stats = this.parseStats(await this.app.vault.adapter.read(path));
+					if (JSON.stringify(stats) !== JSON.stringify({ dayCounts: this.settings.dayCounts, todaysWordCount: this.settings.todaysWordCount })) {
+						throw new Error('The target already contains different stats. Choose a new filename to preserve both files.');
+					}
+				} else {
+					await this.writeStats(path);
+				}
+			}
+			await this.writeConfig({ ...this.settings, dataFilePath: path });
+			this.settings.dataFilePath = path;
+		});
+	}
+
+	async restoreDataFile(value: string) {
+		const path = this.normalizeDataFilePath(value);
+		await this.queueStorage(async () => {
+			const stats = this.parseStats(await this.app.vault.adapter.read(path));
+			await this.writeConfig({ ...this.settings, dataFilePath: path });
+			// Preserve the object referenced by the tracker view.
+			for (const day of Object.keys(this.settings.dayCounts)) delete this.settings.dayCounts[day];
+			Object.assign(this.settings.dayCounts, stats.dayCounts);
+			this.settings.todaysWordCount = stats.todaysWordCount;
+			this.settings.dataFilePath = path;
+			this.currentWordCount = this.settings.dayCounts[this.today] || 0;
+		});
 	}
 
 	markDirty() {
@@ -209,7 +337,7 @@ export default class DailyStats extends Plugin {
 
 	async setSaveIntervalSeconds(seconds: number) {
 		this.settings.saveIntervalSeconds = this.normalizeSaveIntervalSeconds(seconds);
-		await this.saveData(this.settings);
+		await this.saveSettings();
 		this.startSaveTimer();
 	}
 
@@ -234,6 +362,37 @@ class DailyStatsSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 
 		containerEl.empty();
+
+		let dataFilePath = this.plugin.settings.dataFilePath;
+		new Setting(containerEl)
+			.setName('Stats file location')
+			.setDesc('Stats JSON path relative to the vault. Blank uses Daily Stats/daily-stats.json. Settings are stored in the plugin folder as config.json. Apply copies current stats and keeps the old file. Load existing replaces current stats with the selected file (for recovery).')
+			.addText(text => text
+				.setPlaceholder('Daily Stats/daily-stats.json')
+				.setValue(dataFilePath)
+				.onChange(value => { dataFilePath = value; }))
+			.addButton(button => button.setButtonText('Apply').onClick(async () => {
+				button.setDisabled(true);
+				try {
+					await this.plugin.setDataFilePath(dataFilePath);
+					new Notice('Daily Stats: stats file location saved.');
+				} catch (error) {
+					new Notice('Daily Stats: ' + (error instanceof Error ? error.message : String(error)));
+				} finally {
+					button.setDisabled(false);
+				}
+			}))
+			.addButton(button => button.setButtonText('Load existing').onClick(async () => {
+				button.setDisabled(true);
+				try {
+					await this.plugin.restoreDataFile(dataFilePath);
+					new Notice('Daily Stats: existing stats loaded.');
+				} catch (error) {
+					new Notice('Daily Stats: ' + (error instanceof Error ? error.message : String(error)));
+				} finally {
+					button.setDisabled(false);
+				}
+			}));
 
 		new Setting(containerEl)
 			.setName("Save interval")
