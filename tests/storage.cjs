@@ -8,11 +8,20 @@ const compiled = ts.transpileModule(fs.readFileSync('src/main.ts', 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2018 },
 }).outputText;
 const exportsObject = {};
+const clock = { now: new Date(2026, 11, 26, 12) };
 vm.runInNewContext(compiled, {
     exports: exportsObject,
+    console,
+    Date: class extends Date {
+        constructor(...args) {
+            super(...(args.length ? args : [clock.now.getTime()]));
+        }
+    },
+    window: { setInterval: () => 1, clearInterval: () => {} },
     require(name) {
         if (name === 'obsidian') return {
             Plugin: class {}, PluginSettingTab: class {}, Notice: class {},
+            debounce: callback => callback, addIcon: () => {},
             normalizePath: path => path.replace(/\/+/g, '/').replace(/\/$/, ''),
         };
         if (name === './constants') return {};
@@ -34,9 +43,14 @@ async function fixture(saved = stats, files = new Map(), initialize = true) {
         files.set(configPath, JSON.stringify({ saveIntervalSeconds: 30, dataFilePath: path }));
         if (!files.has(path)) files.set(path, JSON.stringify({
             dayCounts: saved.dayCounts || {}, todaysWordCount: saved.todaysWordCount || {},
+            todaysWordCountDate: saved.todaysWordCountDate,
         }));
     }
-    plugin.app = { vault: { configDir: '.obsidian', adapter: {
+    const vaultEvents = new Map();
+    plugin.app = { vault: {
+        configDir: '.obsidian',
+        on: (event, callback) => vaultEvents.set(event, callback),
+        adapter: {
         exists: async path => files.has(path),
         read: async path => {
             if (!files.has(path)) throw new Error('File not found');
@@ -48,14 +62,16 @@ async function fixture(saved = stats, files = new Map(), initialize = true) {
     plugin.loadData = async () => { throw new Error('Legacy data.json must not be read'); };
     plugin.saveData = async () => { throw new Error('Legacy data.json must not be written'); };
     await plugin.loadSettings();
-    return { plugin, files, saved: () => JSON.parse(files.get(configPath)) };
+    return { plugin, files, vaultEvents, saved: () => JSON.parse(files.get(configPath)) };
 }
 
 (async () => {
     const { plugin, files, saved } = await fixture();
     await plugin.setDataFilePath('Daily Stats\\archive\\data.json');
     assert.equal(saved().dataFilePath, 'Daily Stats/archive/data.json');
-    assert.deepEqual(JSON.parse(files.get(saved().dataFilePath)), stats);
+    assert.deepEqual(JSON.parse(files.get(saved().dataFilePath)), {
+        ...stats, todaysWordCountDate: '2026/10/9',
+    });
     assert(files.has('Daily Stats/archive'));
 
     plugin.settings.dayCounts['2026/10/9'] = 60;
@@ -91,7 +107,9 @@ async function fixture(saved = stats, files = new Map(), initialize = true) {
 
     const fresh = await fixture({}, new Map(), false);
     assert.equal(fresh.saved().dataFilePath, defaultStatsPath);
-    assert.deepEqual(JSON.parse(fresh.files.get(defaultStatsPath)), { dayCounts: {}, todaysWordCount: {} });
+    assert.deepEqual(JSON.parse(fresh.files.get(defaultStatsPath)), {
+        dayCounts: {}, todaysWordCount: {}, todaysWordCountDate: null,
+    });
     const missing = new Map([[configPath, JSON.stringify({ dataFilePath: 'missing.json' })]]);
     await assert.rejects(fixture({}, missing, false), /missing/);
     assert(!missing.has('missing.json'));
@@ -112,5 +130,104 @@ async function fixture(saved = stats, files = new Map(), initialize = true) {
     const legacy = await fixture({}, new Map([[legacyPath, legacyContents]]), false);
     assert.deepEqual(copy(legacy.plugin.settings.dayCounts), {});
     assert.equal(legacy.files.get(legacyPath), legacyContents);
-    console.log('Storage checks passed: separate config, persistence, restart, recovery, conflicts, validation, failure handling, legacy file ignored.');
+    const today = '2026/11/26';
+    const yesterday = '2026/11/25';
+    const earlier = '2026/11/24';
+    const syncing = await fixture({
+        dayCounts: { [today]: 20, [yesterday]: 80 },
+        todaysWordCount: { 'shared.md': { initial: 10, current: 30 } },
+        todaysWordCountDate: today,
+    });
+    const active = syncing.plugin;
+    active.app.workspace = { on() {}, getLeavesOfType: () => [], layoutReady: false };
+    active.addStatusBarItem = active.registerView = active.addCommand = active.registerEvent =
+        active.addSettingTab = active.registerInterval = active.register = () => {};
+    await active.onload();
+    const liveCounts = active.settings.dayCounts;
+    active.updateWordCount('one two', 'local.md');
+    active.updateWordCount('one two three four', 'local.md');
+    syncing.files.set(defaultStatsPath, JSON.stringify({
+        dayCounts: { [today]: 21, [yesterday]: 50, [earlier]: 12 },
+        todaysWordCount: { 'shared.md': { initial: 5, current: 20 }, 'remote.md': { initial: 4, current: 10 } },
+        todaysWordCountDate: today,
+    }));
+    syncing.vaultEvents.get('modify')({ path: defaultStatsPath });
+    await active.storageQueue;
+    assert.equal(active.settings.dayCounts, liveCounts);
+    assert.deepEqual(copy(liveCounts), { [today]: 33, [yesterday]: 80, [earlier]: 12 });
+    assert.equal(active.currentWordCount, 33);
+    assert.deepEqual(copy(active.settings.todaysWordCount['shared.md']), { initial: 5, current: 30 });
+
+    const adapter = active.app.vault.adapter;
+    adapter.process = async (path, update) => {
+        const updated = update(await adapter.read(path));
+        await adapter.write(path, updated);
+        return updated;
+    };
+    // A replacement that arrives before saving must also be merged without a vault event.
+    syncing.files.set(defaultStatsPath, JSON.stringify({
+        dayCounts: { [yesterday]: 85 },
+        todaysWordCount: { 'past.md': { initial: 0, current: 99 } },
+        todaysWordCountDate: yesterday,
+    }));
+    await active.flushSettings();
+    let merged = JSON.parse(syncing.files.get(defaultStatsPath));
+    assert.equal(merged.dayCounts[yesterday], 85);
+    assert.equal(merged.dayCounts[today], 33);
+    assert.equal(merged.todaysWordCountDate, today);
+    assert(!merged.todaysWordCount['past.md']);
+
+    // An external version missing its historical total falls back to its dated details.
+    syncing.files.set(defaultStatsPath, JSON.stringify({
+        dayCounts: {},
+        todaysWordCount: { 'past.md': { initial: 1, current: 100 } },
+        todaysWordCountDate: yesterday,
+    }));
+    await active.flushSettings();
+    merged = JSON.parse(syncing.files.get(defaultStatsPath));
+    assert.equal(merged.dayCounts[yesterday], 99);
+    assert.equal(merged.dayCounts[today], 33);
+
+    // Ignore self-generated events and formatting-only changes, preserving local deletions.
+    active.updateWordCount('one', 'local.md');
+    syncing.vaultEvents.get('modify')({ path: defaultStatsPath });
+    await active.storageQueue;
+    syncing.files.set(defaultStatsPath, JSON.stringify(merged));
+    await active.flushSettings();
+    assert.equal(JSON.parse(syncing.files.get(defaultStatsPath)).dayCounts[today], 31);
+
+    syncing.files.set(defaultStatsPath, '{incomplete');
+    active.updateWordCount('one two three', 'local.md');
+    await assert.rejects(active.flushSettings(), { name: 'SyntaxError' });
+    assert.equal(syncing.files.get(defaultStatsPath), '{incomplete');
+    syncing.files.set(defaultStatsPath, JSON.stringify(merged));
+    await active.flushSettings();
+    assert.equal(active.settings.dayCounts[today], 33);
+
+    const historical = await fixture({
+        dayCounts: { [yesterday]: 5 },
+        todaysWordCount: { 'old.md': { initial: 0, current: 200 } },
+        todaysWordCountDate: yesterday,
+    });
+    historical.files.set(defaultStatsPath, JSON.stringify({
+        dayCounts: { [earlier]: 17, [yesterday]: 4 },
+        todaysWordCount: { 'old.md': { initial: 100, current: 102 } },
+        todaysWordCountDate: earlier,
+    }));
+    await historical.plugin.flushSettings();
+    assert.deepEqual(JSON.parse(historical.files.get(defaultStatsPath)), {
+        dayCounts: { [earlier]: 17, [yesterday]: 5 },
+        todaysWordCount: {},
+        todaysWordCountDate: null,
+    });
+
+    clock.now = new Date(2026, 11, 27, 12);
+    active.updateWordCount('one two three', 'shared.md');
+    assert.equal(active.settings.dayCounts[today], 33);
+    assert.equal(active.settings.dayCounts['2026/11/27'], 0);
+    assert.deepEqual(copy(active.settings.todaysWordCount), { 'shared.md': { initial: 3, current: 3 } });
+    await active.flushSettings();
+    assert.equal(JSON.parse(syncing.files.get(defaultStatsPath)).todaysWordCountDate, '2026/11/27');
+
+    console.log('Storage checks passed, including sync merges, date rollover, and invalid remote JSON.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

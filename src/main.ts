@@ -7,9 +7,13 @@ interface WordCount {
 	current: number;
 }
 
-interface DailyStatsSettings {
+interface StatsData {
 	dayCounts: Record<string, number>;
 	todaysWordCount: Record<string, WordCount>;
+	todaysWordCountDate: string | null;
+}
+
+interface DailyStatsSettings extends StatsData {
 	saveIntervalSeconds: number;
 	dataFilePath: string;
 }
@@ -17,6 +21,7 @@ interface DailyStatsSettings {
 const DEFAULT_SETTINGS: DailyStatsSettings = {
 	dayCounts: {},
 	todaysWordCount: {},
+	todaysWordCountDate: null,
 	saveIntervalSeconds: 30,
 	dataFilePath: 'Daily Stats/daily-stats.json',
 }
@@ -32,16 +37,17 @@ export default class DailyStats extends Plugin {
 	private dirty: boolean = false;
 	private saveIntervalId: number | null = null;
 	private storageQueue: Promise<void> = Promise.resolve();
+	private knownStatsContents: string | null = null;
 
 	async onload() {
 		await this.loadSettings();
 
 		this.statusBarEl = this.addStatusBarItem();
 		this.updateDate();
-		if (this.settings.dayCounts.hasOwnProperty(this.today)) {
+		this.currentWordCount = this.settings.dayCounts[this.today] || 0;
+		if (this.settings.todaysWordCountDate === this.today
+			&& this.currentWordCount !== this.sumWordCounts(this.settings.todaysWordCount)) {
 			this.updateCounts();
-		} else {
-			this.currentWordCount = 0;
 		}
 
 		this.debouncedUpdate = debounce((contents: string, filepath: string) => {
@@ -75,6 +81,15 @@ export default class DailyStats extends Plugin {
 				tasks.addPromise(this.flushSettings());
 			})
 		);
+
+		const checkStatsFile = (file: { path: string }) => {
+			if (file.path === this.settings.dataFilePath) {
+				this.queueStorage(() => this.checkForStatsChanges()).catch((error) => console.error(error));
+			}
+		};
+		this.registerEvent(this.app.vault.on('modify', checkStatsFile));
+		this.registerEvent(this.app.vault.on('create', checkStatsFile));
+		this.registerEvent(this.app.vault.on('rename', checkStatsFile));
 
 		this.addSettingTab(new DailyStatsSettingTab(this.app, this));
 
@@ -142,27 +157,29 @@ export default class DailyStats extends Plugin {
 	}
 
 	updateWordCount(contents: string, filepath: string) {
+		this.updateDate();
 		const curr = this.getWordCount(contents);
-		if (this.settings.dayCounts.hasOwnProperty(this.today)) {
-			if (this.settings.todaysWordCount.hasOwnProperty(filepath)) {//updating existing file
-				this.settings.todaysWordCount[filepath].current = curr;
-			} else {//created new file during session
-				this.settings.todaysWordCount[filepath] = { initial: curr, current: curr };
-			}
-		} else {//new day, flush the cache
-			this.settings.todaysWordCount = {};
-			this.settings.todaysWordCount[filepath] = { initial: curr, current: curr };
+		if (this.settings.todaysWordCountDate !== this.today) {
+			this.settings.todaysWordCount = Object.create(null);
+			this.settings.todaysWordCountDate = this.today;
 		}
+		const counts = this.settings.todaysWordCount;
+		const previous = Object.prototype.hasOwnProperty.call(counts, filepath) ? counts[filepath] : undefined;
+		counts[filepath] = { initial: previous ? previous.initial : curr, current: curr };
 		this.updateCounts();
 	}
 
 	updateDate() {
 		const d = new Date();
-		this.today = d.getFullYear() + "/" + d.getMonth() + "/" + d.getDate();
+		const date = d.getFullYear() + "/" + d.getMonth() + "/" + d.getDate();
+		if (date !== this.today) {
+			this.today = date;
+			this.currentWordCount = this.settings.dayCounts[date] || 0;
+		}
 	}
 
 	updateCounts() {
-		this.currentWordCount = Object.values(this.settings.todaysWordCount).map((wordCount) => Math.max(0, wordCount.current - wordCount.initial)).reduce((a, b) => a + b, 0);
+		this.currentWordCount = this.sumWordCounts(this.settings.todaysWordCount);
 		this.settings.dayCounts[this.today] = this.currentWordCount;
 		this.markDirty();
 	}
@@ -176,7 +193,7 @@ export default class DailyStats extends Plugin {
 			throw new Error('Invalid Daily Stats config.json.');
 		}
 		this.settings = {
-			dayCounts: {}, todaysWordCount: {},
+			dayCounts: {}, todaysWordCount: {}, todaysWordCountDate: null,
 			saveIntervalSeconds: config.saveIntervalSeconds === undefined ? DEFAULT_SETTINGS.saveIntervalSeconds : config.saveIntervalSeconds,
 			dataFilePath: config.dataFilePath || DEFAULT_SETTINGS.dataFilePath,
 		};
@@ -185,11 +202,14 @@ export default class DailyStats extends Plugin {
 		if (this.settings.dataFilePath) {
 			try {
 				if (await this.app.vault.adapter.exists(this.settings.dataFilePath)) {
-					const stats = this.parseStats(await this.app.vault.adapter.read(this.settings.dataFilePath));
-					this.settings.dayCounts = stats.dayCounts;
-					this.settings.todaysWordCount = stats.todaysWordCount;
+					const contents = await adapter.read(this.settings.dataFilePath);
+					const stats = this.parseStats(contents);
+					const previous = this.serializeStats(stats);
+					this.replaceStats(stats);
+					this.dirty = this.serializeStats(this.settings) !== previous;
+					this.knownStatsContents = contents;
 				} else if (!hasConfig) {
-					await this.writeStats(this.settings.dataFilePath);
+					this.knownStatsContents = await this.writeStats(this.settings.dataFilePath);
 				} else {
 					throw new Error('The configured stats file is missing.');
 				}
@@ -215,9 +235,7 @@ export default class DailyStats extends Plugin {
 
 	async saveSettings() {
 		await this.queueStorage(async () => {
-			if (this.settings.dataFilePath) {
-				await this.writeStats(this.settings.dataFilePath);
-			}
+			await this.flushStats();
 			await this.writeConfig(this.settings);
 		});
 	}
@@ -241,17 +259,128 @@ export default class DailyStats extends Plugin {
 		return normalized;
 	}
 
-	private parseStats(contents: string): Pick<DailyStatsSettings, 'dayCounts' | 'todaysWordCount'> {
+	private parseStats(contents: string): StatsData {
 		const stats = JSON.parse(contents);
 		const isRecord = (value: any) => value && typeof value === 'object' && !Array.isArray(value);
 		if (!isRecord(stats) || !isRecord(stats.dayCounts) || !isRecord(stats.todaysWordCount)
+			|| (stats.todaysWordCountDate !== undefined && stats.todaysWordCountDate !== null
+				&& (typeof stats.todaysWordCountDate !== 'string' || !this.isStatsDate(stats.todaysWordCountDate)))
 			|| !Object.values(stats.dayCounts).every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)
 			|| !Object.values(stats.todaysWordCount).every((value: any) => isRecord(value)
 				&& typeof value.initial === 'number' && Number.isFinite(value.initial) && value.initial >= 0
 				&& typeof value.current === 'number' && Number.isFinite(value.current) && value.current >= 0)) {
 			throw new Error('The selected file does not contain valid Daily Stats data.');
 		}
-		return { dayCounts: stats.dayCounts, todaysWordCount: stats.todaysWordCount };
+		const { dayCounts, todaysWordCount } = stats;
+		let todaysWordCountDate = stats.todaysWordCountDate;
+		if (todaysWordCountDate === undefined) {
+			// Legacy files stored only the last active day's details.
+			let latest: string | undefined;
+			let latestTime = -Infinity;
+			for (const date of Object.keys(dayCounts)) {
+				if (!this.isStatsDate(date)) continue;
+				const [year, month, day] = date.split('/').map(Number);
+				const time = Date.UTC(year, month, day);
+				if (time > latestTime) {
+					latest = date;
+					latestTime = time;
+				}
+			}
+			todaysWordCountDate = latest && Object.keys(todaysWordCount).length
+				&& dayCounts[latest] === this.sumWordCounts(todaysWordCount) ? latest : null;
+		}
+		return { dayCounts, todaysWordCount, todaysWordCountDate };
+	}
+
+	private isStatsDate(value: string): boolean {
+		if (!/^\d{4}\/(0|[1-9]|1[01])\/([1-9]|[12]\d|3[01])$/.test(value)) return false;
+		const [year, month, day] = value.split('/').map(Number);
+		return day <= new Date(year, month + 1, 0).getDate();
+	}
+
+	private sumWordCounts(counts: Record<string, WordCount>): number {
+		return Object.values(counts).reduce((total, count) => total + Math.max(0, count.current - count.initial), 0);
+	}
+
+	private addMissingDailyTotal(stats: StatsData) {
+		const date = stats.todaysWordCountDate;
+		if (date && !Object.prototype.hasOwnProperty.call(stats.dayCounts, date)) {
+			stats.dayCounts[date] = this.sumWordCounts(stats.todaysWordCount);
+		}
+	}
+
+	private replaceStats(stats: StatsData) {
+		this.addMissingDailyTotal(stats);
+		// The tracker view keeps a reference to this object.
+		for (const day of Object.keys(this.settings.dayCounts)) delete this.settings.dayCounts[day];
+		Object.assign(this.settings.dayCounts, stats.dayCounts);
+		this.settings.todaysWordCount = stats.todaysWordCount;
+		this.settings.todaysWordCountDate = stats.todaysWordCountDate;
+		this.currentWordCount = this.settings.dayCounts[this.today] || 0;
+	}
+
+	private serializeStats(stats: StatsData): string {
+		const dayCounts: StatsData['dayCounts'] = Object.create(null);
+		for (const date of Object.keys(stats.dayCounts).sort()) {
+			dayCounts[date] = stats.dayCounts[date];
+		}
+		const todaysWordCount: StatsData['todaysWordCount'] = Object.create(null);
+		for (const path of Object.keys(stats.todaysWordCount).sort()) {
+			const { initial, current } = stats.todaysWordCount[path];
+			todaysWordCount[path] = { initial, current };
+		}
+		return JSON.stringify({ dayCounts, todaysWordCount, todaysWordCountDate: stats.todaysWordCountDate }, null, 2);
+	}
+
+	private mergeStats(remote: StatsData): StatsData {
+		const dayCounts: StatsData['dayCounts'] = Object.create(null);
+		const todaysWordCount: StatsData['todaysWordCount'] = Object.create(null);
+		let todaysWordCountDate: string | null = null;
+		for (const stats of [this.settings, remote]) {
+			for (const date of Object.keys(stats.dayCounts)) {
+				dayCounts[date] = Math.max(dayCounts[date] || 0, stats.dayCounts[date]);
+			}
+			const date = stats.todaysWordCountDate;
+			if (date && date !== this.today && !Object.prototype.hasOwnProperty.call(stats.dayCounts, date)) {
+				dayCounts[date] = Math.max(dayCounts[date] || 0, this.sumWordCounts(stats.todaysWordCount));
+			}
+			if (date === this.today) {
+				todaysWordCountDate = this.today;
+				for (const path of Object.keys(stats.todaysWordCount)) {
+					const { initial, current } = stats.todaysWordCount[path];
+					const previous = todaysWordCount[path];
+					todaysWordCount[path] = previous ? {
+						initial: Math.min(previous.initial, initial),
+						current: Math.max(previous.current, current),
+					} : { initial, current };
+				}
+			}
+		}
+		if (todaysWordCountDate) {
+			dayCounts[todaysWordCountDate] = this.sumWordCounts(todaysWordCount);
+		}
+		return { dayCounts, todaysWordCount, todaysWordCountDate };
+	}
+
+	private reconcileStats(contents: string) {
+		if (contents === this.knownStatsContents) return;
+		this.updateDate();
+		const remote = this.parseStats(contents);
+		const remoteStats = this.serializeStats(remote);
+		if (this.knownStatsContents !== null
+			&& remoteStats === this.serializeStats(this.parseStats(this.knownStatsContents))) {
+			this.knownStatsContents = contents;
+			return;
+		}
+		const merged = this.mergeStats(remote);
+		this.replaceStats(merged);
+		this.dirty = this.serializeStats(merged) !== remoteStats;
+		this.knownStatsContents = contents;
+	}
+
+	private async checkForStatsChanges() {
+		const contents = await this.app.vault.adapter.read(this.settings.dataFilePath);
+		this.reconcileStats(contents);
 	}
 
 	private async writeStats(path: string) {
@@ -264,42 +393,43 @@ export default class DailyStats extends Plugin {
 				await this.app.vault.adapter.mkdir(folder);
 			}
 		}
-		await this.app.vault.adapter.write(path, JSON.stringify({
-			dayCounts: this.settings.dayCounts,
-			todaysWordCount: this.settings.todaysWordCount,
-		}, null, 2));
+		const contents = this.serializeStats(this.settings);
+		await this.app.vault.adapter.write(path, contents);
+		return contents;
 	}
 
 	async setDataFilePath(value: string) {
 		const path = this.normalizeDataFilePath(value);
 		await this.queueStorage(async () => {
 			if (path === this.settings.dataFilePath) return;
-			if (path) {
-				if (await this.app.vault.adapter.exists(path)) {
-					const stats = this.parseStats(await this.app.vault.adapter.read(path));
-					if (JSON.stringify(stats) !== JSON.stringify({ dayCounts: this.settings.dayCounts, todaysWordCount: this.settings.todaysWordCount })) {
-						throw new Error('The target already contains different stats. Choose a new filename to preserve both files.');
-					}
-				} else {
-					await this.writeStats(path);
+			const adapter = this.app.vault.adapter;
+			let contents: string;
+			if (await adapter.exists(path)) {
+				contents = await adapter.read(path);
+				if (this.serializeStats(this.parseStats(contents)) !== this.serializeStats(this.settings)) {
+					throw new Error('The target already contains different stats. Choose a new filename to preserve both files.');
 				}
+			} else {
+				contents = await this.writeStats(path);
 			}
 			await this.writeConfig({ ...this.settings, dataFilePath: path });
 			this.settings.dataFilePath = path;
+			this.knownStatsContents = contents;
 		});
 	}
 
 	async restoreDataFile(value: string) {
 		const path = this.normalizeDataFilePath(value);
 		await this.queueStorage(async () => {
-			const stats = this.parseStats(await this.app.vault.adapter.read(path));
+			const contents = await this.app.vault.adapter.read(path);
+			const stats = this.parseStats(contents);
 			await this.writeConfig({ ...this.settings, dataFilePath: path });
-			// Preserve the object referenced by the tracker view.
-			for (const day of Object.keys(this.settings.dayCounts)) delete this.settings.dayCounts[day];
-			Object.assign(this.settings.dayCounts, stats.dayCounts);
-			this.settings.todaysWordCount = stats.todaysWordCount;
+			this.updateDate();
+			const previous = this.serializeStats(stats);
+			this.replaceStats(stats);
 			this.settings.dataFilePath = path;
-			this.currentWordCount = this.settings.dayCounts[this.today] || 0;
+			this.knownStatsContents = contents;
+			this.dirty = this.serializeStats(this.settings) !== previous;
 		});
 	}
 
@@ -308,13 +438,32 @@ export default class DailyStats extends Plugin {
 	}
 
 	async flushSettings() {
-		if (!this.dirty) {
-			return;
-		}
+		await this.queueStorage(() => this.flushStats());
+	}
 
-		this.dirty = false;
+	private async flushStats() {
+		// Some sync clients replace the file without a vault event.
+		if (!this.dirty) await this.checkForStatsChanges();
+		if (!this.dirty) return;
+
+		const adapter = this.app.vault.adapter;
+		const path = this.settings.dataFilePath;
+		const update = (contents: string) => {
+			this.reconcileStats(contents);
+			if (!this.dirty) return contents;
+			const updated = this.serializeStats(this.settings);
+			this.dirty = false;
+			return updated;
+		};
 		try {
-			await this.saveSettings();
+			if (typeof adapter.process === 'function') {
+				this.knownStatsContents = await adapter.process(path, update);
+			} else {
+				const contents = await adapter.read(path);
+				const updated = update(contents);
+				if (updated !== contents) await adapter.write(path, updated);
+				this.knownStatsContents = updated;
+			}
 		} catch (error) {
 			this.dirty = true;
 			throw error;
